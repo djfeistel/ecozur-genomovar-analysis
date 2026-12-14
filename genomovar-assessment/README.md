@@ -15,6 +15,20 @@ Raw reciprocal best match (RBM) files were generate using the [enveomics aai.rb]
 script. The files are not included here because the collection contains approximately **32,000 files**. The RBM heatmaps and summary tables
 are included.
 
+### Genomovar pathotype uniformity
+
+[genomovar_pathotype_uniformity_stacked_barplot.png](results/genomovar_pathotype_uniformity_stacked_barplot.png)
+shows whether genomes within the same genomovar share the same in silico
+pathotype. Only genomovars with at least two genomes are included. Each bar is
+a genomovar, bar height is the number of genomes, and colors show the
+pathotypes of its members. Panel A shows genomovars whose members all have
+the same pathotype (uniform), and panel B shows genomovars whose members
+have more than one pathotype (non-uniform). Most genomovars are uniform.
+
+`XXX` denotes an unknown pathotype: no pathotype was detected by the
+read-mapping methods used (refer to Methods in the paper). In this plot,
+`XXX` is treated as its own category.
+
 ## How to run
 
 With Python 3.12, run from this directory:
@@ -36,12 +50,13 @@ python3 scripts/plot_within_genomovar_ani.py --rbm-min-identity 99.8 --rbm-dir /
 ```
 
 The default RBM cutoff is 100%; `--rbm-min-identity` sets an inclusive cutoff.
-Output names distinguish the two thresholds.
+Output names distinguish the two thresholds. RBM files are read in parallel
+(`--rbm-jobs`, default 8). Each RBM run also writes a `_vs_ANI.png` scatter plot
+with one point per genome pair: retained ANI against that pair's RBM ratio.
 
 ## Methods
 
-**Genome selection:** Genomes without metadata are excluded from grouped
-analyses. Genomovars with at least three members are shown, ordered by
+**Genome selection:** Genomovars with at least three members are shown, ordered by
 phylogroup and then genomovar.
 
 **ANI comparisons:** Self comparisons are removed. Each genome pair is
