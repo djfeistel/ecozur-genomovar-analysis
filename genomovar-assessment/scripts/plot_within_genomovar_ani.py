@@ -43,13 +43,17 @@ ratios with equal weight, not pooled RBM counts. Reciprocal files count once:
 use the retained ANI direction if both exist, otherwise the available file.
 Missing comparisons are reported, never treated as zero. Only genomes in the
 existing violin analysis are used; genome self comparisons are excluded.
-RBM files are streamed with bounded memory. Threshold-specific output names
+RBM files are streamed with bounded memory by --rbm-jobs parallel readers
+(default 8). Threshold-specific output names
 keep different cutoffs separate. Identity is used as reported in column 3;
 100% reported identity does not establish full-length gene identity.
+The RBM section also writes one PNG scatter plot ("_vs_ANI.png"): one point per
+genome pair, x = the retained ANI value, y = that pair's RBM ratio.
 """
 
 import argparse
-from itertools import combinations
+from concurrent.futures import ThreadPoolExecutor
+from itertools import combinations, repeat
 from pathlib import Path
 import re
 import sys
@@ -306,6 +310,13 @@ def nonnegative_int(value):
     return number
 
 
+def positive_int(value):
+    number = int(value)
+    if number < 1:
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    return number
+
+
 def build_genomovar_matrix(selected, metadata, summary):
     order = summary["genomovar_complete"].tolist()
     rank = {label: i for i, label in enumerate(order)}
@@ -514,7 +525,7 @@ def count_rbm_identities(path, threshold):
     return qualifying, total
 
 
-def read_rbm_pairs(rbm_dir, selected, metadata, summary, input_genomes, threshold):
+def read_rbm_pairs(rbm_dir, selected, metadata, summary, input_genomes, threshold, jobs=8):
     if not rbm_dir.is_dir():
         raise NotADirectoryError(f"RBM directory does not exist: {rbm_dir}")
     order = summary["genomovar_complete"].tolist()
@@ -546,9 +557,9 @@ def read_rbm_pairs(rbm_dir, selected, metadata, summary, input_genomes, threshol
     inventory["reciprocal_pairs"] = sum(len(paths) == 2 for paths in files.values())
     warnings = []
     records = []
-    processed = 0
-    print(f"RBM: streaming {len(files):,} files at identity >= {threshold:g}%.",
-          file=sys.stderr, flush=True)
+    pending = []
+    print(f"RBM: streaming {len(files):,} files at identity >= {threshold:g}% "
+          f"with {jobs} parallel readers.", file=sys.stderr, flush=True)
     for a, b in combinations(sorted(group_of), 2):
         group_a, group_b = sorted((group_of[a], group_of[b]), key=rank.__getitem__)
         record = {
@@ -575,16 +586,23 @@ def read_rbm_pairs(rbm_dir, selected, metadata, summary, input_genomes, threshol
                 record["unused_reciprocal_file"] = next(
                     other.name for other in paths if other != path
                 )
-            qualifying, total = count_rbm_identities(path, threshold)
+            pending.append((record, path))
+        records.append(record)
+    # Reading many small files over network storage is latency-bound, so threads overlap I/O.
+    with ThreadPoolExecutor(max_workers=jobs) as executor:
+        counts = executor.map(
+            count_rbm_identities, [path for _, path in pending], repeat(threshold)
+        )
+        for processed, ((record, path), (qualifying, total)) in enumerate(
+            zip(pending, counts), start=1
+        ):
             record.update(
                 rbm_file=path.name, qualifying_rows=qualifying, total_rows=total,
                 ratio=qualifying / total, status="available",
             )
-            processed += 1
-            if processed % 1000 == 0 or processed == len(files):
-                print(f"RBM: processed {processed:,}/{len(files):,} files.",
+            if processed % 1000 == 0 or processed == len(pending):
+                print(f"RBM: processed {processed:,}/{len(pending):,} files.",
                       file=sys.stderr, flush=True)
-        records.append(record)
     pairs = pd.DataFrame(records)
     for column in ["qualifying_rows", "total_rows"]:
         pairs[column] = pairs[column].astype("Int64")
@@ -618,10 +636,57 @@ def build_rbm_matrix(pairs, summary):
     return matrix, counts, warnings
 
 
+def write_rbm_ani_scatter(pairs, selected, prefix, cutoff_label):
+    available = pairs.loc[pairs["status"] == "available"]
+    data = available.merge(
+        selected[[*PAIR_COLUMNS, "ani"]], on=PAIR_COLUMNS, how="left", validate="one_to_one"
+    )
+    missing_ani = int(data["ani"].isna().sum())
+    data = data.dropna(subset=["ani"])
+    if data.empty:
+        raise ValueError("No genome pairs have both an RBM ratio and a retained ANI value.")
+    within = data["genomovar_a"].eq(data["genomovar_b"])
+    sns.set_theme(style="whitegrid", context="paper", font="DejaVu Sans")
+    fig, ax = plt.subplots(figsize=(8.5, 6.8))
+    fig.subplots_adjust(left=0.11, right=0.97, bottom=0.17, top=0.9)
+    for mask, label, color, order in [
+        (~within, "Between genomovars", "#9E9E9E", 2),
+        (within, "Within genomovar", "#D55E00", 3),
+    ]:
+        ax.scatter(
+            data.loc[mask, "ani"], data.loc[mask, "ratio"],
+            s=7, alpha=0.55, color=color, edgecolors="none", zorder=order,
+            label=f"{label} (n={int(mask.sum()):,} pairs)",
+        )
+    ax.axvline(99.5, color="#333333", linestyle="--", linewidth=0.9, zorder=1,
+               label="99.5% ANI (genomovar threshold)")
+    ax.set_ylim(-0.02, 1.02)
+    ax.set_xlabel("Pairwise ANI (%)", fontsize=12, labelpad=8)
+    ax.set_ylabel(f"RBMs with identity >= {cutoff_label}% / total RBMs",
+                  fontsize=12, labelpad=8)
+    ax.tick_params(labelsize=10)
+    ax.grid(color="#E5E5E5", linewidth=0.7)
+    ax.set_axisbelow(True)
+    sns.despine(ax=ax)
+    ax.legend(loc="upper left", fontsize=9, frameon=True, markerscale=2.5)
+    fig.suptitle(f"ANI vs. fraction of RBMs at >= {cutoff_label}% sequence identity",
+                 fontsize=14, fontweight="semibold", y=0.96)
+    fig.text(0.11, 0.06,
+             "Each point is one unique genome pair; ANI from the retained fastANI direction "
+             "(larger query-fragment count).", fontsize=8.5, color="#444444")
+    fig.text(0.11, 0.03,
+             f"Ratio = RBM rows with column 3 >= {cutoff_label}% / all RBM rows for that "
+             "pair; pairs lacking RBM or ANI are omitted.", fontsize=8.5, color="#444444")
+    path = Path(f"{prefix}_vs_ANI.png")
+    fig.savefig(path, dpi=450, facecolor="white")
+    plt.close(fig)
+    return path, len(data), missing_ani
+
+
 def write_rbm_matrix(selected, metadata, summary, input_genomes,
-                     rbm_dir, output_prefix, threshold, seed):
+                     rbm_dir, output_prefix, threshold, seed, jobs=8):
     pairs, inventory, warnings = read_rbm_pairs(
-        rbm_dir, selected, metadata, summary, input_genomes, threshold
+        rbm_dir, selected, metadata, summary, input_genomes, threshold, jobs
     )
     matrix, counts, cell_warnings = build_rbm_matrix(pairs, summary)
     warnings.extend(cell_warnings)
@@ -655,6 +720,15 @@ def write_rbm_matrix(selected, metadata, summary, input_genomes,
         fig.savefig(path, dpi=450, facecolor="white")
         outputs.append(path)
     plt.close(fig)
+    scatter_path, scatter_pairs, scatter_missing_ani = write_rbm_ani_scatter(
+        pairs, selected, prefix, cutoff_label
+    )
+    outputs.append(scatter_path)
+    if scatter_missing_ani:
+        warning = (f"{scatter_missing_ani} genome pairs with RBM ratios have no retained "
+                   "ANI value and are omitted from the ANI scatter plot.")
+        warnings.append(warning)
+        print(f"WARNING: RBM: {warning}", file=sys.stderr)
     available = pairs.loc[pairs["status"] == "available"]
     report_path = Path(f"{prefix}_report.txt")
     outputs.append(report_path)
@@ -691,6 +765,8 @@ def write_rbm_matrix(selected, metadata, summary, input_genomes,
         "An empty matrix cell is NA; pair-count matrices count available genome pairs.",
         "Axes, phylogroup annotations, and membership match the ANI heatmap.",
         "Heatmap scale is 0 to 1; annotations use 2 decimals; TSV ratios are unrounded.",
+        f"ANI scatter: {scatter_pairs} genome pairs, one point each (not genomovar means); "
+        "x = retained ANI, y = per-pair RBM ratio.",
         f"Input paths, ANI exclusions, and software versions: {output_prefix}_report.txt",
         "",
         *[f"WARNING: {warning}" for warning in warnings],
@@ -722,6 +798,8 @@ def main(argv=None):
                         help="Directory of genomeA___genomeB.rbm files; used only when RBM analysis is enabled.")
     parser.add_argument("--rbm-min-identity", type=identity_percentage,
                         help="Enable RBM analysis at this inclusive percent-identity cutoff, e.g. 99.8.")
+    parser.add_argument("--rbm-jobs", type=positive_int, default=8,
+                        help="Parallel RBM file readers (default: 8).")
     args = parser.parse_args(argv)
     ani = read_ani(args.ani)
     metadata = read_metadata(args.metadata)
@@ -787,7 +865,8 @@ def main(argv=None):
     if args.rbm or args.rbm_min_identity is not None:
         threshold = 100.0 if args.rbm_min_identity is None else args.rbm_min_identity
         write_rbm_matrix(selected, metadata, summary, input_genomes,
-                         args.rbm_dir, args.output_prefix, threshold, args.seed)
+                         args.rbm_dir, args.output_prefix, threshold, args.seed,
+                         args.rbm_jobs)
     return 0
 
 
